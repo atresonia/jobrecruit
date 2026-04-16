@@ -44,4 +44,4 @@ def get_settings() -> Settings:
     Returns:
         The application Settings loaded from environment.
     """
-    raise NotImplementedError
+    return Settings()

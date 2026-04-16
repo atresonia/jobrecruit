@@ -4,12 +4,38 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import Pool
 
 from jobpilot.config import Settings, get_settings
 from jobpilot.db.models import Base
+
+
+def _enable_sqlite_fks(dbapi_conn: object, _connection_record: object) -> None:
+    """Enable foreign key enforcement for SQLite connections."""
+    cursor = dbapi_conn.cursor()  # type: ignore[union-attr]
+    cursor.execute("PRAGMA foreign_keys = ON")
+    cursor.close()
+
+
+def _expand_sqlite_url(url: str) -> str:
+    """Expand ~ in SQLite database URLs.
+
+    Args:
+        url: A SQLAlchemy database URL string.
+
+    Returns:
+        The URL with ~ expanded to the user's home directory.
+    """
+    prefix = "sqlite:///"
+    if url.startswith(prefix):
+        path_part = url[len(prefix):]
+        expanded = str(Path(path_part).expanduser())
+        return f"{prefix}{expanded}"
+    return url
 
 
 def create_engine_from_settings(settings: Settings) -> Engine:
@@ -21,7 +47,10 @@ def create_engine_from_settings(settings: Settings) -> Engine:
     Returns:
         A configured SQLAlchemy Engine.
     """
-    raise NotImplementedError
+    url = _expand_sqlite_url(settings.database_url)
+    eng = create_engine(url, echo=(settings.log_level == "DEBUG"))
+    event.listen(Pool, "connect", _enable_sqlite_fks)
+    return eng
 
 
 def init_db(engine: Engine) -> None:
@@ -30,7 +59,7 @@ def init_db(engine: Engine) -> None:
     Args:
         engine: The SQLAlchemy engine to use.
     """
-    raise NotImplementedError
+    Base.metadata.create_all(engine)
 
 
 @contextmanager
@@ -43,4 +72,13 @@ def get_session(settings: Settings | None = None) -> Generator[Session, None, No
     Yields:
         An active SQLAlchemy Session.
     """
-    raise NotImplementedError
+    resolved_settings = settings or get_settings()
+    engine = create_engine_from_settings(resolved_settings)
+    init_db(engine)
+    with Session(engine) as session:
+        try:
+            yield session
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
