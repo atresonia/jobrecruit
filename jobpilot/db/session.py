@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session
@@ -13,10 +13,13 @@ from sqlalchemy.pool import Pool
 from jobpilot.config import Settings, get_settings
 from jobpilot.db.models import Base
 
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
 
 def _enable_sqlite_fks(dbapi_conn: object, _connection_record: object) -> None:
     """Enable foreign key enforcement for SQLite connections."""
-    cursor = dbapi_conn.cursor()  # type: ignore[union-attr]
+    cursor = dbapi_conn.cursor()  # type: ignore[attr-defined]
     cursor.execute("PRAGMA foreign_keys = ON")
     cursor.close()
 

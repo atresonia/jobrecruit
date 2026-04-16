@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from typing import TYPE_CHECKING
 
 import pytest
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session
 
 from jobpilot.db.models import Base
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 
 @pytest.fixture

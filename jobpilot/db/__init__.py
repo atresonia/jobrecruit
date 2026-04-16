@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from jobpilot.db.models import Application, Base, Company, Contact, Event, VALID_STATUSES
+from jobpilot.db.models import VALID_STATUSES, Application, Base, Company, Contact, Event
 from jobpilot.db.session import create_engine_from_settings, get_session, init_db
 
 __all__ = [

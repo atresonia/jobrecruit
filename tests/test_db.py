@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import pytest
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
 
-from jobpilot.db.models import Application, Company, Contact, Event, VALID_STATUSES
+from jobpilot.db.models import VALID_STATUSES, Application, Company, Contact, Event
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 
 class TestApplicationModel:
