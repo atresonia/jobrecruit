@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 
 from jobpilot.db.models import VALID_STATUSES, Application, Event
 from jobpilot.tracker.exceptions import (
@@ -15,6 +15,7 @@ from jobpilot.tracker.exceptions import (
 )
 
 if TYPE_CHECKING:
+    from sqlalchemy import Select
     from sqlalchemy.orm import Session
 
     from jobpilot.tracker.schemas import ApplicationCreate, ApplicationFilter
@@ -91,11 +92,11 @@ def get_application(session: Session, app_id: int) -> Application:
     return app
 
 
-def list_applications(
-    session: Session, filters: ApplicationFilter
-) -> list[Application]:
-    """List applications with optional filters, ordered by date_applied desc."""
-    stmt = select(Application)
+def _apply_filters(
+    stmt: Select[Any],
+    filters: ApplicationFilter,
+) -> Select[Any]:
+    """Apply shared filter predicates to a select statement."""
     if filters.status:
         stmt = stmt.where(Application.status == filters.status)
     if filters.platform:
@@ -106,6 +107,31 @@ def list_applications(
         stmt = stmt.where(Application.date_applied >= filters.date_from)
     if filters.date_to:
         stmt = stmt.where(Application.date_applied <= filters.date_to)
+    return stmt
+
+
+def count_applications(session: Session, filters: ApplicationFilter) -> int:
+    """Count total applications matching the given filters.
+
+    Args:
+        session: Active database session.
+        filters: Filter parameters (limit/offset are ignored).
+
+    Returns:
+        Total number of matching applications.
+    """
+    stmt = select(func.count()).select_from(Application)
+    stmt = _apply_filters(stmt, filters)
+    result = session.execute(stmt).scalar()
+    return result or 0
+
+
+def list_applications(
+    session: Session, filters: ApplicationFilter
+) -> list[Application]:
+    """List applications with optional filters, ordered by date_applied desc."""
+    stmt = select(Application)
+    stmt = _apply_filters(stmt, filters)
     stmt = stmt.order_by(Application.date_applied.desc())
     stmt = stmt.offset(filters.offset).limit(filters.limit)
     return list(session.execute(stmt).scalars().all())

@@ -24,8 +24,20 @@ _STATUS_COLORS: dict[str, str] = {
 }
 
 
-def render_applications_table(apps: list[Application]) -> None:
-    """Render a Rich table of applications with colored status column."""
+def render_applications_table(
+    apps: list[Application],
+    total: int | None = None,
+    page: int = 1,
+    per_page: int = 25,
+) -> None:
+    """Render a Rich table of applications with colored status column.
+
+    Args:
+        apps: Applications to display on this page.
+        total: Total matching applications across all pages.
+        page: Current page number (1-indexed).
+        per_page: Number of results per page.
+    """
     table = Table(title="Applications")
     table.add_column("ID", justify="right", style="bold")
     table.add_column("Company")
@@ -46,7 +58,17 @@ def render_applications_table(apps: list[Application]) -> None:
         )
 
     console.print(table)
-    console.print(f"{len(apps)} application(s) found.")
+
+    if total is not None:
+        start = (page - 1) * per_page + 1
+        end = start + len(apps) - 1
+        total_pages = (total + per_page - 1) // per_page
+        console.print(
+            f"Showing {start}–{end} of {total} application(s)  "
+            f"(page {page}/{total_pages})"
+        )
+    else:
+        console.print(f"{len(apps)} application(s) found.")
 
 
 def render_application_detail(app: Application) -> None:
