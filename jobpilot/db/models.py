@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 VALID_STATUSES: tuple[str, ...] = (
     "applied",
     "screening",
+    "assessment",
     "interview",
     "offer",
     "rejected",

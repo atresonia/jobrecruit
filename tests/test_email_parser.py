@@ -9,15 +9,26 @@ from unittest.mock import MagicMock, patch
 
 from jobpilot.db.models import Application
 from jobpilot.email_parser.classifier import (
+    ClassificationResult,
     EmailCategory,
     classify_email,
 )
 from jobpilot.email_parser.extractor import (
+    ExtractedData,
     _extract_role_from_body,
     extract_from_email,
 )
 from jobpilot.email_parser.gmail import SCOPES, GmailClient, RawEmail, _decode_body
-from jobpilot.email_parser.sync import _DEFAULT_QUERY, sync_emails
+from jobpilot.email_parser.llm_classifier import (
+    _map_category,
+    classify_and_extract_with_fallback,
+)
+from jobpilot.email_parser.sync import (
+    _DEFAULT_QUERY,
+    SyncResult,
+    _process_single_email,
+    sync_emails,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -307,16 +318,29 @@ class TestBase64UrlDecode:
 # Sync tests
 # ---------------------------------------------------------------------------
 
+def _keyword_fallback(
+    email: RawEmail, api_key: str
+) -> tuple[ClassificationResult, ExtractedData]:
+    """Use keyword classifier + regex extractor (no LLM).
+
+    Reusable mock target for sync tests that need deterministic
+    classification without API calls.
+    """
+    classification = classify_email(email)
+    extracted = extract_from_email(email)
+    return classification, extracted
+
+
 class TestSyncEmails:
     """Tests for sync_emails orchestrator."""
 
-    def _make_mock_client(self, emails: list[RawEmail]) -> GmailClient:
-        """Create a mock GmailClient that returns the given emails."""
-        client = MagicMock(spec=GmailClient)
-        client.fetch_emails.return_value = emails
-        return client
-
-    def test_sync_creates_new_applications(self, session: Session) -> None:
+    @patch(
+        "jobpilot.email_parser.sync.classify_and_extract_with_fallback",
+        side_effect=_keyword_fallback,
+    )
+    def test_sync_creates_new_applications(
+        self, _mock_clf: MagicMock, session: Session
+    ) -> None:
         emails = [LINKEDIN_CONFIRMATION, GLASSDOOR_INTERVIEW, GENERIC_OFFER]
         client = self._make_client(emails)
         result = sync_emails(session, client)
@@ -325,7 +349,13 @@ class TestSyncEmails:
         apps = session.query(Application).all()
         assert len(apps) == 3
 
-    def test_sync_deduplicates_on_second_call(self, session: Session) -> None:
+    @patch(
+        "jobpilot.email_parser.sync.classify_and_extract_with_fallback",
+        side_effect=_keyword_fallback,
+    )
+    def test_sync_deduplicates_on_second_call(
+        self, _mock_clf: MagicMock, session: Session
+    ) -> None:
         emails = [LINKEDIN_CONFIRMATION, GLASSDOOR_INTERVIEW, GENERIC_OFFER]
         client = self._make_client(emails)
 
@@ -336,7 +366,13 @@ class TestSyncEmails:
         assert second.skipped == 3
         assert second.new_applications == 0
 
-    def test_sync_skips_unknown_emails(self, session: Session) -> None:
+    @patch(
+        "jobpilot.email_parser.sync.classify_and_extract_with_fallback",
+        side_effect=_keyword_fallback,
+    )
+    def test_sync_skips_unknown_emails(
+        self, _mock_clf: MagicMock, session: Session
+    ) -> None:
         client = self._make_client([AMBIGUOUS_EMAIL])
         result = sync_emails(session, client)
 
@@ -488,9 +524,9 @@ class TestClassifierBugFixes:
         assert result.category == EmailCategory.APPLICATION_CONFIRMED
 
     def test_handshake_platform_detection(self) -> None:
-        from jobpilot.email_parser.classifier import _detect_platform
+        from jobpilot.email_parser.platforms import detect_platform
 
-        platform = _detect_platform(
+        platform = detect_platform(
             "handshake@notifications.joinhandshake.com"
         )
         assert platform == "handshake"
@@ -605,3 +641,383 @@ class TestHandshakeYouAppliedTo:
         data = extract_from_email(email)
         assert data.company == "Pinetree"
         assert data.platform == "handshake"
+
+
+# ---------------------------------------------------------------------------
+# Bug fix regression tests — rejection email classification
+# ---------------------------------------------------------------------------
+
+
+class TestRejectionClassificationFixes:
+    """Verify rejection emails are not misclassified as confirmations."""
+
+    def test_application_update_with_not_moving_forward(self) -> None:
+        email = RawEmail(
+            message_id="msg_rej_update",
+            subject="Application Update for Sonia",
+            sender="careers@example.com",
+            date=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+            body_text=(
+                "Hi Sonia, thank you for your interest. Unfortunately, "
+                "we've decided not to move forward with your application "
+                "at this time."
+            ),
+        )
+        result = classify_email(email)
+        assert result.category == EmailCategory.REJECTION
+
+    def test_update_regarding_application_iaps(self) -> None:
+        email = RawEmail(
+            message_id="msg_rej_iaps",
+            subject="Update Regarding Your Application to IAPS",
+            sender="recruiting@iaps.org",
+            date=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+            body_text=(
+                "Dear Sonia, after reviewing your application, we have "
+                "decided not to move forward at this time. We wish you "
+                "the best in your job search."
+            ),
+        )
+        result = classify_email(email)
+        assert result.category == EmailCategory.REJECTION
+
+    def test_applied_intuition_after_careful_consideration(self) -> None:
+        email = RawEmail(
+            message_id="msg_rej_ai",
+            subject="[Applied Intuition] Application Update",
+            sender="careers@appliedintuition.com",
+            date=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+            body_text=(
+                "Thank you for applying. After careful consideration, "
+                "we have decided to pursue other candidates for this role."
+            ),
+        )
+        result = classify_email(email)
+        assert result.category == EmailCategory.REJECTION
+
+    def test_spotify_rejection_not_misclassified_as_interview(self) -> None:
+        email = RawEmail(
+            message_id="msg_spotify_rej",
+            subject="Your Interview with Spotify",
+            sender="recruiting@spotify.com",
+            date=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+            body_text=(
+                "Thank you for your interest in Spotify. After your phone "
+                "screen, we won't be advancing you to the next round. "
+                "We wish you the best in your search."
+            ),
+        )
+        result = classify_email(email)
+        assert result.category == EmailCategory.REJECTION
+
+    def test_interview_invite_positive_case(self) -> None:
+        email = RawEmail(
+            message_id="msg_interview_pos",
+            subject="Invitation to schedule an interview",
+            sender="recruiting@example.com",
+            date=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+            body_text=(
+                "We'd like to schedule an interview with you for the "
+                "Software Engineer position."
+            ),
+        )
+        result = classify_email(email)
+        assert result.category == EmailCategory.INTERVIEW_INVITE
+
+    def test_confirmation_not_overridden_without_rejection_signal(self) -> None:
+        email = RawEmail(
+            message_id="msg_conf_google",
+            subject="Thank you for applying to Google",
+            sender="careers@google.com",
+            date=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+            body_text=(
+                "We appreciate your interest in Google. Our team will "
+                "review your application and get back to you."
+            ),
+        )
+        result = classify_email(email)
+        assert result.category == EmailCategory.APPLICATION_CONFIRMED
+
+
+# ---------------------------------------------------------------------------
+# Bug fix regression tests — assessment classification
+# ---------------------------------------------------------------------------
+
+
+class TestAssessmentClassification:
+    """Verify assessment emails are classified correctly."""
+
+    def test_online_assessment_invitation(self) -> None:
+        email = RawEmail(
+            message_id="msg_assess_quora",
+            subject="Complete your online assessment",
+            sender="recruiting@quora.com",
+            date=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+            body_text=(
+                "Please complete the following coding challenge within "
+                "5 days. Good luck!"
+            ),
+        )
+        result = classify_email(email)
+        assert result.category == EmailCategory.ASSESSMENT
+
+    def test_hiring_assessment_results_not_offer(self) -> None:
+        email = RawEmail(
+            message_id="msg_assess_google",
+            subject="Google | Hiring Assessment Results",
+            sender="recruiting@google.com",
+            date=datetime(2026, 4, 15, 10, 0, tzinfo=UTC),
+            body_text=(
+                "Congratulations, you passed the online assessment. "
+                "We will be in touch with next steps."
+            ),
+        )
+        result = classify_email(email)
+        assert result.category == EmailCategory.ASSESSMENT
+
+
+# ---------------------------------------------------------------------------
+# LLM classifier tests
+# ---------------------------------------------------------------------------
+
+
+class TestLLMClassifierFallback:
+    """Tests for LLM classifier with fallback to keyword classifier."""
+
+    def test_fallback_on_empty_api_key(self) -> None:
+        """Empty API key triggers fallback to keyword classifier."""
+        classification, extracted = classify_and_extract_with_fallback(
+            LINKEDIN_CONFIRMATION, ""
+        )
+        assert classification.category == EmailCategory.APPLICATION_CONFIRMED
+        assert classification.confidence >= 0.5
+
+    def test_not_job_related_maps_to_unknown(self) -> None:
+        """LLM category 'not_job_related' maps to EmailCategory.UNKNOWN."""
+        category = _map_category("not_job_related")
+        assert category == EmailCategory.UNKNOWN
+
+    def test_valid_category_maps_correctly(self) -> None:
+        """Valid LLM categories map to the right EmailCategory."""
+        assert _map_category("rejection") == EmailCategory.REJECTION
+        assert _map_category("offer") == EmailCategory.OFFER
+        assert _map_category("assessment") == EmailCategory.ASSESSMENT
+
+    def test_invalid_category_maps_to_unknown(self) -> None:
+        """Unknown LLM category string maps to EmailCategory.UNKNOWN."""
+        category = _map_category("some_garbage_value")
+        assert category == EmailCategory.UNKNOWN
+
+    @patch("jobpilot.email_parser.llm_classifier.anthropic.Anthropic")
+    @patch("jobpilot.email_parser.llm_classifier.get_settings")
+    def test_llm_result_not_job_related_skipped(
+        self, mock_settings: MagicMock, mock_anthropic_cls: MagicMock
+    ) -> None:
+        """Email classified as not_job_related by LLM is skipped."""
+        mock_settings.return_value.classifier_model = "claude-haiku-4-5-20251001"
+        mock_response = MagicMock()
+        mock_response.content = [
+            MagicMock(
+                text='{"category": "not_job_related", "company": null, '
+                '"role": null, "platform": "other", "confidence": 0.95}'
+            )
+        ]
+        mock_anthropic_cls.return_value.messages.create.return_value = (
+            mock_response
+        )
+
+        classification, _ = classify_and_extract_with_fallback(
+            AMBIGUOUS_EMAIL, "fake-key"
+        )
+        assert classification.category == EmailCategory.UNKNOWN
+
+
+# ---------------------------------------------------------------------------
+# Dedup and status progression tests
+# ---------------------------------------------------------------------------
+
+
+class TestSyncDedup:
+    """Tests for application deduplication during sync."""
+
+    def test_two_emails_same_company_one_application(
+        self, session: Session
+    ) -> None:
+        """Two emails for the same company produce one Application."""
+        email1 = RawEmail(
+            message_id="msg_google_001",
+            subject="Thank you for applying to Google",
+            sender="careers@google.com",
+            date=datetime(2026, 4, 10, 12, 0, tzinfo=UTC),
+            body_text="We received your application.",
+        )
+        email2 = RawEmail(
+            message_id="msg_google_002",
+            subject="Update on your application",
+            sender="careers@google.com",
+            date=datetime(2026, 4, 12, 9, 0, tzinfo=UTC),
+            body_text=(
+                "After careful consideration, we have decided not to "
+                "move forward with your application."
+            ),
+        )
+
+        existing_ids: set[str] = set()
+        result = SyncResult()
+
+        with patch(
+            "jobpilot.email_parser.sync.classify_and_extract_with_fallback"
+        ) as mock_clf:
+            mock_clf.side_effect = [
+                (
+                    ClassificationResult(
+                        category=EmailCategory.APPLICATION_CONFIRMED,
+                        confidence=0.95,
+                        matched_keywords=[],
+                    ),
+                    ExtractedData(
+                        company="Google",
+                        role="Software Engineer",
+                        date=email1.date,
+                        platform="other",
+                    ),
+                ),
+                (
+                    ClassificationResult(
+                        category=EmailCategory.REJECTION,
+                        confidence=0.95,
+                        matched_keywords=[],
+                    ),
+                    ExtractedData(
+                        company="Google",
+                        role="Software Engineer",
+                        date=email2.date,
+                        platform="other",
+                    ),
+                ),
+            ]
+
+            _process_single_email(session, email1, existing_ids, result)
+            session.flush()
+            _process_single_email(session, email2, existing_ids, result)
+            session.flush()
+
+        apps = session.query(Application).all()
+        assert len(apps) == 1
+        assert apps[0].company == "Google"
+        assert len(apps[0].events) == 2
+        assert result.new_applications == 1
+        assert result.updated_applications == 1
+
+    def test_status_progresses_from_applied_to_rejected(
+        self, session: Session
+    ) -> None:
+        """Rejection email updates status from 'applied' to 'rejected'."""
+        email1 = RawEmail(
+            message_id="msg_msft_001",
+            subject="Thank you for applying to Microsoft",
+            sender="careers@microsoft.com",
+            date=datetime(2026, 4, 10, 12, 0, tzinfo=UTC),
+            body_text="We received your application.",
+        )
+        email2 = RawEmail(
+            message_id="msg_msft_002",
+            subject="Update regarding your application",
+            sender="careers@microsoft.com",
+            date=datetime(2026, 4, 14, 10, 0, tzinfo=UTC),
+            body_text="We will not be moving forward.",
+        )
+
+        existing_ids: set[str] = set()
+        result = SyncResult()
+
+        with patch(
+            "jobpilot.email_parser.sync.classify_and_extract_with_fallback"
+        ) as mock_clf:
+            mock_clf.side_effect = [
+                (
+                    ClassificationResult(
+                        category=EmailCategory.APPLICATION_CONFIRMED,
+                        confidence=0.95,
+                        matched_keywords=[],
+                    ),
+                    ExtractedData(
+                        company="Microsoft",
+                        role="Unknown",
+                        date=email1.date,
+                        platform="other",
+                    ),
+                ),
+                (
+                    ClassificationResult(
+                        category=EmailCategory.REJECTION,
+                        confidence=0.95,
+                        matched_keywords=[],
+                    ),
+                    ExtractedData(
+                        company="Microsoft",
+                        role=None,
+                        date=email2.date,
+                        platform="other",
+                    ),
+                ),
+            ]
+
+            _process_single_email(session, email1, existing_ids, result)
+            session.flush()
+            _process_single_email(session, email2, existing_ids, result)
+            session.flush()
+
+        app = session.query(Application).one()
+        assert app.status == "rejected"
+        assert len(app.events) == 2
+
+    def test_status_does_not_downgrade(self, session: Session) -> None:
+        """Applied email does not downgrade an interview-status app."""
+        now = datetime(2026, 4, 12, 10, 0, tzinfo=UTC)
+        app = Application(
+            company="Notion",
+            role="ML Engineer",
+            platform="other",
+            date_applied=now,
+            status="interview",
+            last_updated=now,
+            source_email_id="msg_notion_001",
+        )
+        session.add(app)
+        session.flush()
+
+        email = RawEmail(
+            message_id="msg_notion_002",
+            subject="Thank you for applying to Notion",
+            sender="careers@notion.so",
+            date=datetime(2026, 4, 10, 8, 0, tzinfo=UTC),
+            body_text="We received your application.",
+        )
+
+        existing_ids: set[str] = set()
+        result = SyncResult()
+
+        with patch(
+            "jobpilot.email_parser.sync.classify_and_extract_with_fallback"
+        ) as mock_clf:
+            mock_clf.return_value = (
+                ClassificationResult(
+                    category=EmailCategory.APPLICATION_CONFIRMED,
+                    confidence=0.95,
+                    matched_keywords=[],
+                ),
+                ExtractedData(
+                    company="Notion",
+                    role="ML Engineer",
+                    date=email.date,
+                    platform="other",
+                ),
+            )
+
+            _process_single_email(session, email, existing_ids, result)
+            session.flush()
+
+        session.refresh(app)
+        assert app.status == "interview"
+        assert result.updated_applications == 1

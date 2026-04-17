@@ -148,8 +148,8 @@ def sync(days: int, verbose: bool) -> None:
     from datetime import UTC, datetime, timedelta
 
     from jobpilot.config import get_settings
-    from jobpilot.email_parser.classifier import classify_email
     from jobpilot.email_parser.gmail import GmailClient
+    from jobpilot.email_parser.llm_classifier import classify_and_extract_with_fallback
     from jobpilot.email_parser.sync import sync_emails
 
     settings = get_settings()
@@ -173,25 +173,26 @@ def sync(days: int, verbose: bool) -> None:
 
     since = datetime.now(UTC) - timedelta(days=days)
 
-    if verbose:
-        from jobpilot.email_parser.sync import _DEFAULT_QUERY
+    from jobpilot.email_parser.sync import _DEFAULT_QUERY
 
-        emails = client.fetch_emails(
-            query=_DEFAULT_QUERY, after_date=since,
-        )
+    emails = client.fetch_emails(query=_DEFAULT_QUERY, after_date=since)
+
+    if verbose:
         for email in emails:
-            cls_result = classify_email(email)
+            cls_result, extracted = classify_and_extract_with_fallback(
+                email, settings.anthropic_api_key
+            )
             click.echo(
                 f"  [{cls_result.category.value:>22}] "
                 f"conf={cls_result.confidence:.2f}  "
-                f"from={email.sender[:40]:<40}  "
-                f"subj={email.subject[:60]}"
+                f"company={extracted.company or 'Unknown':20s}  "
+                f"subj={email.subject[:50]}"
             )
         click.echo(f"\nTotal emails fetched: {len(emails)}")
         click.echo("---")
 
     with get_session() as session:
-        result = sync_emails(session, client, since=since)
+        result = sync_emails(session, client, since=since, prefetched_emails=emails)
 
     print_success(
         f"Sync complete: {result.new_applications} new, "

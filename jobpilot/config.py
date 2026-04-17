@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///~/.jobpilot/jobpilot.db"
     google_sheet_id: str | None = None
     email_check_interval: int = 60
+    classifier_model: str = "claude-haiku-4-5-20251001"
     advisor_model: str = "claude-sonnet-4-20250514"
     log_level: str = "INFO"
 

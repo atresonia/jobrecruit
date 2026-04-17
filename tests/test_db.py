@@ -170,9 +170,10 @@ class TestValidStatuses:
         """VALID_STATUSES contains all expected status values."""
         assert "applied" in VALID_STATUSES
         assert "screening" in VALID_STATUSES
+        assert "assessment" in VALID_STATUSES
         assert "interview" in VALID_STATUSES
         assert "offer" in VALID_STATUSES
         assert "rejected" in VALID_STATUSES
         assert "ghosted" in VALID_STATUSES
         assert "withdrawn" in VALID_STATUSES
-        assert len(VALID_STATUSES) == 7
+        assert len(VALID_STATUSES) == 8

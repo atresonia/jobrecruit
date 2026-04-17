@@ -110,7 +110,9 @@ def _load_or_refresh_credentials(
         )
         creds = flow.run_local_server(port=0)
 
-    assert creds is not None
+    if creds is None:
+        msg = "OAuth flow completed but returned no credentials"
+        raise RuntimeError(msg)
     token_path.write_text(creds.to_json())  # type: ignore[no-untyped-call]
     return creds
 

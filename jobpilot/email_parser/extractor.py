@@ -8,14 +8,10 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from jobpilot.email_parser.platforms import detect_platform
+
 if TYPE_CHECKING:
     from jobpilot.email_parser.gmail import RawEmail
-
-_PLATFORM_SENDERS: dict[str, str] = {
-    "linkedin": "linkedin.com",
-    "glassdoor": "glassdoor.com",
-    "handshake": "joinhandshake.com",
-}
 
 
 class ExtractedData(BaseModel):
@@ -38,7 +34,7 @@ def extract_from_email(email: RawEmail) -> ExtractedData:
     Returns:
         ExtractedData with extracted fields.
     """
-    platform = _detect_platform(email.sender)
+    platform = detect_platform(email.sender)
     extractors = {
         "linkedin": _extract_linkedin,
         "glassdoor": _extract_glassdoor,
@@ -46,22 +42,6 @@ def extract_from_email(email: RawEmail) -> ExtractedData:
     }
     extractor = extractors.get(platform, _extract_generic)
     return extractor(email)
-
-
-def _detect_platform(sender: str) -> str:
-    """Detect email platform from sender address.
-
-    Args:
-        sender: The sender email or display name.
-
-    Returns:
-        Platform name or 'other'.
-    """
-    sender_lower = sender.lower()
-    for platform, domain in _PLATFORM_SENDERS.items():
-        if domain in sender_lower:
-            return platform
-    return "other"
 
 
 def _extract_linkedin(email: RawEmail) -> ExtractedData:

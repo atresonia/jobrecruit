@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from jobpilot.email_parser.platforms import detect_platform
+
 if TYPE_CHECKING:
     from jobpilot.email_parser.gmail import RawEmail
 
@@ -18,6 +20,7 @@ class EmailCategory(Enum):
     REJECTION = "rejection"
     INTERVIEW_INVITE = "interview_invite"
     FOLLOW_UP = "follow_up"
+    ASSESSMENT = "assessment"
     OFFER = "offer"
     UNKNOWN = "unknown"
 
@@ -28,13 +31,6 @@ class ClassificationResult(BaseModel):
     category: EmailCategory
     confidence: float
     matched_keywords: list[str]
-
-
-PLATFORM_SENDERS: dict[str, str] = {
-    "linkedin": "linkedin.com",
-    "glassdoor": "glassdoor.com",
-    "handshake": "joinhandshake.com",
-}
 
 GENERIC_KEYWORDS: dict[EmailCategory, list[str]] = {
     EmailCategory.APPLICATION_CONFIRMED: [
@@ -52,7 +48,6 @@ GENERIC_KEYWORDS: dict[EmailCategory, list[str]] = {
         "application has been submitted",
         "successfully submitted",
         "application confirmation",
-        "regarding your application",
     ],
     EmailCategory.REJECTION: [
         "unfortunately",
@@ -70,13 +65,17 @@ GENERIC_KEYWORDS: dict[EmailCategory, list[str]] = {
         "unable to move forward",
         "not able to offer",
         "decided to pursue other candidates",
+        "decided not to move forward",
+        "won't be advancing",
     ],
     EmailCategory.INTERVIEW_INVITE: [
         "schedule an interview",
         "interview invitation",
         "like to invite you",
-        "phone screen",
-        "next round",
+        "schedule a phone screen",
+        "phone screen scheduled",
+        "advance to the next round",
+        "move forward to the next round",
         "interview prep",
     ],
     EmailCategory.FOLLOW_UP: [
@@ -89,6 +88,19 @@ GENERIC_KEYWORDS: dict[EmailCategory, list[str]] = {
         "update on your application",
         "update regarding your application",
         "important information about your application",
+    ],
+    EmailCategory.ASSESSMENT: [
+        "online assessment",
+        "coding challenge",
+        "technical assessment",
+        "coding assessment",
+        "take-home assignment",
+        "take home assignment",
+        "complete your assessment",
+        "assessment invitation",
+        "hiring assessment",
+        "skills assessment",
+        "complete the following assessment",
     ],
     EmailCategory.OFFER: [
         "pleased to offer",
@@ -112,7 +124,7 @@ LINKEDIN_KEYWORDS: dict[EmailCategory, list[str]] = {
         "regret to inform",
     ],
     EmailCategory.INTERVIEW_INVITE: [
-        "interview",
+        "interview scheduled",
         "schedule a call",
         "next steps in the process",
     ],
@@ -156,6 +168,15 @@ HANDSHAKE_KEYWORDS: dict[EmailCategory, list[str]] = {
     ],
 }
 
+_CATEGORY_PRIORITY: dict[EmailCategory, int] = {
+    EmailCategory.REJECTION: 5,
+    EmailCategory.OFFER: 4,
+    EmailCategory.INTERVIEW_INVITE: 3,
+    EmailCategory.ASSESSMENT: 2,
+    EmailCategory.FOLLOW_UP: 2,
+    EmailCategory.APPLICATION_CONFIRMED: 1,
+}
+
 _PLATFORM_KEYWORD_MAP: dict[str, dict[EmailCategory, list[str]]] = {
     "linkedin": LINKEDIN_KEYWORDS,
     "glassdoor": GLASSDOOR_KEYWORDS,
@@ -182,32 +203,50 @@ def classify_email(email: RawEmail) -> ClassificationResult:
             category=EmailCategory.UNKNOWN, confidence=0.0, matched_keywords=[]
         )
 
-    platform = _detect_platform(email.sender)
+    platform = detect_platform(email.sender)
 
     if platform in _PLATFORM_KEYWORD_MAP:
         result = _match_keywords(
             text, _PLATFORM_KEYWORD_MAP[platform], platform_bonus=True
         )
         if result.category != EmailCategory.UNKNOWN:
-            return result
+            return _check_body_rejection_override(email.body_text, result)
 
-    return _match_keywords(text, GENERIC_KEYWORDS, platform_bonus=False)
+    result = _match_keywords(text, GENERIC_KEYWORDS, platform_bonus=False)
+    return _check_body_rejection_override(email.body_text, result)
 
 
-def _detect_platform(sender: str) -> str:
-    """Detect the email platform from the sender address.
+def _check_body_rejection_override(
+    body: str, result: ClassificationResult
+) -> ClassificationResult:
+    """Override to REJECTION if body contains strong rejection signals.
+
+    Only applies when the initial classification is APPLICATION_CONFIRMED
+    or FOLLOW_UP — categories that can mask a rejection.
 
     Args:
-        sender: The sender email address or name.
+        body: The raw body text of the email.
+        result: The initial classification result.
 
     Returns:
-        Platform name ('linkedin', 'glassdoor', 'handshake', or 'other').
+        Original result, or a REJECTION override if body signals match.
     """
-    sender_lower = sender.lower()
-    for platform, domain in PLATFORM_SENDERS.items():
-        if domain in sender_lower:
-            return platform
-    return "other"
+    if result.category not in (
+        EmailCategory.APPLICATION_CONFIRMED,
+        EmailCategory.FOLLOW_UP,
+        EmailCategory.INTERVIEW_INVITE,
+    ):
+        return result
+    body_lower = body.lower()
+    rejection_keywords = GENERIC_KEYWORDS[EmailCategory.REJECTION]
+    body_matches = [kw for kw in rejection_keywords if kw in body_lower]
+    if body_matches:
+        return ClassificationResult(
+            category=EmailCategory.REJECTION,
+            confidence=0.80,
+            matched_keywords=body_matches,
+        )
+    return result
 
 
 def _is_noise(text: str) -> bool:
@@ -255,7 +294,11 @@ def _match_keywords(
 
     for category, keywords in keyword_sets.items():
         matched = [kw for kw in keywords if kw in text]
-        if len(matched) > best_count:
+        cat_priority = _CATEGORY_PRIORITY.get(category, 0)
+        best_priority = _CATEGORY_PRIORITY.get(best_category, 0)
+        if len(matched) > best_count or (
+            len(matched) == best_count and cat_priority > best_priority
+        ):
             best_count = len(matched)
             best_category = category
             best_matches = matched

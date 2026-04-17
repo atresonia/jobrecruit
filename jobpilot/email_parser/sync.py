@@ -8,14 +8,14 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from jobpilot.config import get_settings
 from jobpilot.db.models import Application, Event
-from jobpilot.email_parser.classifier import (
-    EmailCategory,
-    classify_email,
-)
-from jobpilot.email_parser.extractor import extract_from_email
+from jobpilot.email_parser.classifier import EmailCategory
+from jobpilot.email_parser.llm_classifier import classify_and_extract_with_fallback
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sqlalchemy.orm import Session
 
     from jobpilot.email_parser.classifier import ClassificationResult
@@ -28,12 +28,29 @@ _CATEGORY_TO_STATUS: dict[EmailCategory, str] = {
     EmailCategory.INTERVIEW_INVITE: "interview",
     EmailCategory.OFFER: "offer",
     EmailCategory.FOLLOW_UP: "applied",
+    EmailCategory.ASSESSMENT: "assessment",
+}
+
+_STATUS_PRIORITY: dict[str, int] = {
+    "applied": 1,
+    "screening": 2,
+    "assessment": 3,
+    "interview": 4,
+    "offer": 5,
+    "rejected": 10,
+    "ghosted": 10,
+    "withdrawn": 10,
 }
 
 _DEFAULT_QUERY: str = (
     "(from:jobs-noreply@linkedin.com"
     " OR from:notifications.joinhandshake.com"
     " OR from:no-reply@joinhandshake.com"
+    " OR from:myworkday.com"
+    " OR from:ashbyhq.com"
+    " OR from:hire.lever.co"
+    " OR from:greenhouse-mail.io"
+    " OR from:icims.com"
     " OR subject:\"your application\" OR subject:\"application confirmation\""
     " OR subject:\"application received\" OR subject:\"interview invitation\""
     " OR subject:\"offer letter\" OR subject:\"moved forward\""
@@ -45,7 +62,24 @@ _DEFAULT_QUERY: str = (
     " OR subject:\"update on your application\""
     " OR subject:\"update regarding your application\""
     " OR subject:\"application submitted\""
-    " OR subject:\"not moving forward\")"
+    " OR subject:\"not moving forward\""
+    " OR subject:\"application update\""
+    " OR subject:\"thank you for your interest\""
+    " OR subject:\"thanks for your interest\""
+    " OR subject:\"your application status\""
+    " OR subject:\"decision on your application\""
+    " OR subject:\"online assessment\""
+    " OR subject:\"coding challenge\""
+    " OR subject:\"technical assessment\""
+    " OR subject:\"coding assessment\""
+    " OR subject:\"complete your assessment\""
+    " OR subject:\"hiring assessment\""
+    " OR subject:\"thank you for your interest\""
+    " OR subject:\"your interest in\""
+    " OR subject:\"follow-up\""
+    " OR subject:\"coding challenge\""
+    " OR subject:\"take-home\""
+    " OR subject:\"we appreciate your interest\")"
     " -subject:\"is hiring\" -subject:\"and more jobs\""
 )
 
@@ -63,6 +97,7 @@ def sync_emails(
     session: Session,
     gmail_client: GmailClient,
     since: datetime | None = None,
+    prefetched_emails: Sequence[RawEmail] | None = None,
 ) -> SyncResult:
     """Fetch, classify, extract, and upsert emails into the database.
 
@@ -70,22 +105,33 @@ def sync_emails(
         session: SQLAlchemy database session.
         gmail_client: Authenticated GmailClient instance.
         since: Only process emails after this date.
+        prefetched_emails: If provided, skip fetching and use these emails.
 
     Returns:
         SyncResult summarising what happened.
     """
-    emails = gmail_client.fetch_emails(
-        query=_DEFAULT_QUERY, after_date=since
+    if prefetched_emails is not None:
+        emails = prefetched_emails
+    else:
+        emails = gmail_client.fetch_emails(
+            query=_DEFAULT_QUERY, after_date=since
+        )
+
+    existing_ids = _get_existing_email_ids(
+        session, [e.message_id for e in emails]
     )
+
     result = SyncResult()
     for email in emails:
-        _process_single_email(session, email, result)
+        _process_single_email(session, email, existing_ids, result)
+    session.commit()
     return result
 
 
 def _process_single_email(
     session: Session,
     email: RawEmail,
+    existing_ids: set[str],
     result: SyncResult,
 ) -> None:
     """Process one email: classify, extract, deduplicate, upsert.
@@ -93,36 +139,148 @@ def _process_single_email(
     Args:
         session: SQLAlchemy database session.
         email: A RawEmail to process.
+        existing_ids: Set of already-processed message IDs.
         result: SyncResult to update in place.
     """
-    if _is_duplicate(session, email.message_id):
+    if email.message_id in existing_ids:
         result.skipped += 1
         return
 
-    classification = classify_email(email)
+    settings = get_settings()
+    classification, extracted = classify_and_extract_with_fallback(
+        email, settings.anthropic_api_key
+    )
     if classification.category == EmailCategory.UNKNOWN:
         result.skipped += 1
         return
 
-    extracted = extract_from_email(email)
-    _create_application_from_email(session, email, classification, extracted)
-    result.new_applications += 1
+    existing_app = _find_existing_application(
+        session, extracted.company or "Unknown"
+    )
+    if existing_app is not None:
+        _update_existing_application(
+            session, existing_app, email, classification, extracted
+        )
+        existing_ids.add(email.message_id)
+        result.updated_applications += 1
+    else:
+        _create_application_from_email(
+            session, email, classification, extracted
+        )
+        existing_ids.add(email.message_id)
+        result.new_applications += 1
 
 
-def _is_duplicate(session: Session, message_id: str) -> bool:
-    """Check if an email has already been processed.
+def _find_existing_application(
+    session: Session, company: str
+) -> Application | None:
+    """Find an existing application by company name (case-insensitive).
 
     Args:
         session: SQLAlchemy database session.
-        message_id: The Gmail message ID.
+        company: The company name to search for.
 
     Returns:
-        True if an Application with this source_email_id exists.
+        The existing Application or None.
     """
-    stmt = select(Application).where(
-        Application.source_email_id == message_id
+    if not company or company == "Unknown":
+        return None
+    stmt = (
+        select(Application)
+        .where(Application.company.ilike(company))
+        .order_by(Application.date_applied.asc())
+        .limit(1)
     )
-    return session.execute(stmt).scalar_one_or_none() is not None
+    return session.execute(stmt).scalar_one_or_none()
+
+
+def _update_existing_application(
+    session: Session,
+    app: Application,
+    email: RawEmail,
+    classification: ClassificationResult,
+    extracted: ExtractedData,
+) -> None:
+    """Update an existing application with new email data.
+
+    Updates status only if the new status represents a progression
+    or terminal state. Updates role if currently unknown.
+
+    Args:
+        session: SQLAlchemy database session.
+        app: The existing Application to update.
+        email: The raw email.
+        classification: The classification result.
+        extracted: The extracted data.
+    """
+    new_status = _CATEGORY_TO_STATUS.get(
+        classification.category, "applied"
+    )
+    _maybe_update_status(app, new_status)
+    _maybe_update_role(app, extracted.role)
+    app.last_updated = datetime.now(UTC)
+    _add_event(session, app, email, classification)
+
+
+def _maybe_update_status(app: Application, new_status: str) -> None:
+    """Update application status if the new status is a progression.
+
+    Args:
+        app: The Application to potentially update.
+        new_status: The new status string.
+    """
+    new_priority = _STATUS_PRIORITY.get(new_status, 0)
+    current_priority = _STATUS_PRIORITY.get(app.status, 0)
+    if new_priority > current_priority:
+        app.status = new_status
+
+
+def _maybe_update_role(app: Application, new_role: str | None) -> None:
+    """Update application role if currently unknown.
+
+    Args:
+        app: The Application to potentially update.
+        new_role: The new role string from extraction.
+    """
+    if app.role == "Unknown" and new_role:
+        app.role = new_role
+
+
+def _get_existing_email_ids(
+    session: Session, message_ids: list[str]
+) -> set[str]:
+    """Batch-check which message IDs already exist in the database.
+
+    Checks both Application.source_email_id and Event.details for
+    previously processed message IDs.
+
+    Args:
+        session: SQLAlchemy database session.
+        message_ids: List of Gmail message IDs to check.
+
+    Returns:
+        Set of message IDs that already have an Application.
+    """
+    if not message_ids:
+        return set()
+    stmt = select(Application.source_email_id).where(
+        Application.source_email_id.in_(message_ids)
+    )
+    rows = session.execute(stmt).scalars().all()
+    found: set[str] = {r for r in rows if r is not None}
+
+    remaining = [mid for mid in message_ids if mid not in found]
+    for mid in remaining:
+        detail_pattern = f"Email [{mid}]:%"
+        check = (
+            select(Event.id)
+            .where(Event.details.like(detail_pattern))
+            .limit(1)
+        )
+        if session.execute(check).scalar_one_or_none() is not None:
+            found.add(mid)
+
+    return found
 
 
 def _create_application_from_email(
@@ -155,13 +313,28 @@ def _create_application_from_email(
     )
     session.add(app)
     session.flush()
+    _add_event(session, app, email, classification)
 
+
+def _add_event(
+    session: Session,
+    app: Application,
+    email: RawEmail,
+    classification: ClassificationResult,
+) -> None:
+    """Add an Event record for a processed email.
+
+    Args:
+        session: SQLAlchemy database session.
+        app: The Application the event belongs to.
+        email: The raw email.
+        classification: The classification result.
+    """
     event = Event(
         application_id=app.id,
         event_type=classification.category.value,
         date=email.date,
-        details=f"Email: {email.subject}",
+        details=f"Email [{email.message_id}]: {email.subject}",
         source="email",
     )
     session.add(event)
-    session.commit()
